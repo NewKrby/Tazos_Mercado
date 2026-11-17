@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/db.json
+data/db.json.tmp
+.DS_Store
