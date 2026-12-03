@@ -1,6 +1,7 @@
 """Almacenamiento en un archivo JSON.
 
-Todo (usuarios, tazos, publicaciones y bloques) vive en un solo JSON. Cada operación lo lee
+Todo (usuarios, tazos, publicaciones, bloques y auditoría) vive en un solo JSON; las llaves
+privadas y el secreto del servidor viven aparte (keys.json y secret.key). Cada operación lo lee
 fresco del disco, así una edición a mano se detecta de inmediato, y lo escribe completo y de
 forma atómica solo si la operación terminó bien (si algo falla, no se guarda nada).
 """
@@ -12,16 +13,23 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from .crypto import Keystore, Vault, load_secret
 from .errors import DomainError
+
+DB_VERSION = 2
 
 
 def empty_db() -> dict:
     return {
-        "meta": {"version": 1, "difficulty": 4, "next_tazo": 1, "next_listing": 1},
+        "meta": {"version": DB_VERSION, "difficulty": 4, "block_size": 3, "next_tazo": 1, "next_listing": 1,
+                 "system_public_key": None},
         "users": {},
-        "sessions": {},
+        "revoked": {},          # tokens JWT cancelados al cerrar sesión: jti -> expiración
+        "login_attempts": {},   # intentos fallidos por usuario (límite de intentos)
+        "audit": [],            # registro de auditoría encadenado con hashes
         "tazos": {},
         "listings": [],
+        "pending": [],          # transacciones firmadas que esperan entrar a un bloque
         "chain": [],
         "demo_backup": None,
     }
@@ -31,6 +39,10 @@ class Store:
     def __init__(self, path: str | os.PathLike):
         self.path = Path(path)
         self.lock = threading.RLock()
+        self.vault = Vault(load_secret(self.path.parent / "secret.key"))
+        self.keys = Keystore(self.path.parent / "keys.json", self.vault)
+        # El administrador debe activar la verificación en dos pasos (TAZOS_ADMIN_2FA=0 la hace opcional).
+        self.require_admin_2fa = os.environ.get("TAZOS_ADMIN_2FA", "1") != "0"
 
     def exists(self) -> bool:
         return self.path.exists()

@@ -1,6 +1,6 @@
 # Mercado de tazos
 
-Mercado de tazos hecho con **FastAPI (Python)**. Cada compra y reventa se registra en una cadena de bloques propia (SHA-256 + prueba de trabajo) que se guarda en un solo archivo JSON.
+Mercado de tazos hecho con **FastAPI (Python)**. Cada compra y reventa se registra en una cadena de bloques propia (SHA-256 + prueba de trabajo, varias transacciones por bloque, árbol de Merkle y firmas digitales Ed25519) que se guarda en un solo archivo JSON.
 
 - **Comprador**: ve los tazos a la venta (del mercado o de reventa), compra, revende los suyos y consulta el historial de cada tazo con su dueño anterior.
 - **Administrador**: ve quién compra, quién revende, ganancias por reventa, volumen y tazos que más cambian de dueño; crea y retira tazos; prueba qué pasa si alguien modifica un bloque.
@@ -21,6 +21,16 @@ python -m uvicorn app.main:app --reload
 Abre <http://127.0.0.1:8000/>. La primera vez se crea `data/db.json` con datos de ejemplo (tarda unos segundos porque mina los bloques). Para empezar de cero, borra ese archivo y reinicia.
 
 La documentación automática de la API está en <http://127.0.0.1:8000/docs>.
+
+## Novedades de la versión 2
+
+- **Recorrido guiado (driver.js)**: botón "Ayuda" en cada pantalla; arranca solo la primera vez de cada rol.
+- **Seguridad de acceso**: sesiones JWT que expiran (30 min, se renuevan con la actividad y se cancelan al salir), bloqueo de 5 min tras 5 intentos fallidos, verificación en dos pasos (TOTP con QR y 8 códigos de respaldo) y registro de auditoría encadenado con hash.
+- **Cadena**: cada transacción va firmada (Ed25519), las transacciones esperan en una cola y se agrupan en bloques de 3 (o el administrador las mina ya), y cada bloque guarda su raíz de Merkle con "Prueba de Merkle" verificable en la interfaz.
+- **Administrador**: debe activar 2FA en su primer ingreso (página Seguridad) antes de usar el panel. Para desactivar esa exigencia en pruebas: `TAZOS_ADMIN_2FA=0`.
+- Variables opcionales: `TAZOS_SECRET` (secreto del servidor), `TAZOS_ACCESS_TTL` (segundos de vida del token).
+- Si existe un `db.json` de la versión 1, se respalda como `data/db.v1.respaldo.json` y se crea uno nuevo.
+- **Limitación honesta**: las llaves privadas de los usuarios las guarda el servidor cifradas (`data/keys.json`, `data/secret.key`; no se suben a git). Es firma custodiada, no en el dispositivo del usuario.
 
 ## Cuentas de ejemplo
 
@@ -60,6 +70,9 @@ Las imágenes no forman parte de la cadena de bloques, así que cambiarlas no ro
 
 ```
 app/blockchain.py   hash, minado, validación de la cadena y reconstrucción de dueños
+app/crypto.py       llaves Ed25519, firmas y bóveda cifrada
+app/auth.py         JWT, bloqueo por intentos y TOTP
+app/audit.py        registro de auditoría encadenado
 app/store.py        lectura/escritura atómica del JSON (si algo falla, no se guarda nada)
 app/services.py     reglas del mercado: compra, reventa, historial, analíticas, demo
 app/main.py         rutas de la API y permisos por rol
@@ -69,12 +82,12 @@ static/             interfaz web (HTML, CSS y JavaScript sin dependencias)
 tests/              pruebas con pytest
 ```
 
-Ejecutar las pruebas: `python -m pytest -q` (tardan ~45 s por el minado).
+Ejecutar las pruebas: `python -m pytest -q` (44 pruebas).
 
 ## Reglas importantes
 
 - Una venta es un bloque `[TRANSFER]` con el vendedor, el comprador y el precio. El dueño anterior de un tazo sale de ese historial.
 - Antes de cada operación se valida toda la cadena y que el JSON coincida con ella. Si no coincide, se cancela con el mensaje del bloque que falló.
 - Solo un comprador puede quedarse con un tazo: las compras se procesan una a una con un candado.
-- El dinero es virtual y las contraseñas se guardan con hash y sal; es un proyecto académico, no está pensado para producción (las sesiones viven en el JSON y no hay HTTPS).
+- El dinero es virtual y las contraseñas se guardan con hash y sal; es un proyecto académico, no está pensado para producción (no hay HTTPS).
 - La dificultad del minado (4 ceros por defecto) se cambia en el parámetro `difficulty` de `seed()` en `app/seed.py`.

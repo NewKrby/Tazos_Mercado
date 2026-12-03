@@ -148,3 +148,27 @@ input[type=file] { padding: 8px; max-width: 100%; }
 .zeros { color: var(--ok); font-weight: 800; }
 .hash.big { font-size: .95rem; color: var(--text); padding: 10px 12px; background: #0a0e1c; border: 1px solid var(--line); border-radius: 10px; }
 .jsonpre { margin: 8px 0 0; padding: 12px 14px; background: #0a0e1c; border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; font-size: .8rem; line-height: 1.5; color: #cfd8ff; font-family: ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+
+/* ---- bloques con varias transacciones, pendientes, 2FA y recorrido ---- */
+.pill.bad { color: var(--bad); }
+.txs { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; }
+.txs li { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 6px 10px; background: #0f1424; border: 1px solid var(--line); border-radius: 8px; font-size: .92rem; }
+.txs li > span { flex: 1 1 260px; }
+.pending { border-style: dashed; }
+.steps { margin: 0 0 8px; padding-left: 20px; }
+.qr { display: flex; justify-content: center; margin: 10px 0; }
+.qr svg { width: 200px; height: 200px; background: #fff; border-radius: 10px; padding: 6px; }
+.codes { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; margin: 10px 0; }
+.codes code { background: #0f1424; border: 1px solid var(--line); padding: 8px 10px; border-radius: 8px; text-align: center; letter-spacing: .06em; }
+#help { white-space: nowrap; }
+.driver-popover.tazos-tour { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 18px 50px rgba(0,0,0,.55); max-width: 340px; }
+.driver-popover.tazos-tour .driver-popover-title { color: var(--text); font-size: 1.05rem; font-weight: 800; }
+.driver-popover.tazos-tour .driver-popover-description { color: var(--muted); font-size: .95rem; line-height: 1.5; }
+.driver-popover.tazos-tour .driver-popover-progress-text { color: var(--muted); }
+.driver-popover.tazos-tour button { background: var(--accent); color: var(--accent-ink); text-shadow: none; border: 0; border-radius: 9px; padding: 7px 14px; font-weight: 700; }
+.driver-popover.tazos-tour button.driver-popover-prev-btn { background: transparent; color: var(--text); border: 1px solid var(--line); }
+.driver-popover.tazos-tour .driver-popover-close-btn { background: transparent; color: var(--muted); border: 0; }
+.driver-popover.tazos-tour .driver-popover-arrow-side-bottom.driver-popover-arrow, .driver-popover.tazos-tour .driver-popover-arrow-side-bottom { border-bottom-color: var(--panel); }
+.driver-popover.tazos-tour .driver-popover-arrow-side-top.driver-popover-arrow { border-top-color: var(--panel); }
+.driver-popover.tazos-tour .driver-popover-arrow-side-left.driver-popover-arrow { border-left-color: var(--panel); }
+.driver-popover.tazos-tour .driver-popover-arrow-side-right.driver-popover-arrow { border-right-color: var(--panel); }

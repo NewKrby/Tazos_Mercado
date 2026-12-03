@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import os
 import re
 import threading
@@ -13,11 +14,12 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import audit
 from . import services as S
-from .blockchain import GENESIS_PREV, check_integrity, compute_hash, mine_with_stats
+from .blockchain import GENESIS_PREV, compute_hash, make_tx, mine_with_stats, tx_id
 from .errors import DomainError
 from .seed import seed
-from .store import Store
+from .store import DB_VERSION, Store
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -52,18 +54,48 @@ class MineRequest(BaseModel):
     block_index: int | None = Field(default=None, ge=0)     # si viene, se vuelve a minar ese bloque
 
 
+class Code(BaseModel):
+    code: str = Field(min_length=1, max_length=20)
+
+
+class Mfa(BaseModel):
+    mfa_token: str
+    code: str = Field(min_length=1, max_length=20)
+
+
+class Disable2FA(BaseModel):
+    password: str
+    code: str = Field(min_length=1, max_length=20)
+
+
 class Tamper(BaseModel):
     index: int
     text: str = "[TRANSFER] Tazo TZ-001 TRANSFERIDO DE: Ana A: Alguien más"
 
 
 
+def compatible(store: Store) -> bool:
+    try:
+        db = store.read()
+        return db["meta"].get("version") == DB_VERSION and store.keys.exists()
+    except (KeyError, DomainError):
+        return False
+
+
 def create_app(db_path: str | None = None) -> FastAPI:
     store = Store(db_path or os.environ.get("TAZOS_DB", ROOT / "data" / "db.json"))
+    if store.exists() and not compatible(store):
+        # Un db.json de una versión anterior (sin firmas ni transacciones) no se puede usar: se respalda.
+        backup = store.path.with_name("db.v1.respaldo.json")
+        n = 1
+        while backup.exists():
+            n += 1
+            backup = store.path.with_name(f"db.v1.respaldo{n}.json")
+        store.path.rename(backup)
     if not store.exists():
         seed(store)
 
-    app = FastAPI(title="Mercado de tazos", version="1.1")
+    app = FastAPI(title="Mercado de tazos", version="2.0")
     app.state.store = store
 
     # Imágenes: data/images/TZ-001.png (o .jpg/.webp/.gif). Puedes copiar archivos ahí a mano
@@ -90,14 +122,23 @@ def create_app(db_path: str | None = None) -> FastAPI:
         return JSONResponse(status_code=exc.status, content=exc.body())
 
     # ----- sesión y permisos -----
-    def current(authorization: str | None = Header(default=None)) -> dict | None:
-        token = authorization.removeprefix("Bearer ").strip() if authorization else None
-        return S.user_from_token(store, token)
+    @app.middleware("http")
+    async def remember_ip(request: Request, call_next):
+        audit.ip_var.set(request.client.host if request.client else None)
+        return await call_next(request)
 
-    def need_user(u=Depends(current)) -> dict:
-        if not u:
-            raise DomainError(401, "sin_sesion", "Inicia sesión para continuar.")
-        return u
+    def bearer(authorization: str | None) -> str | None:
+        return authorization.removeprefix("Bearer ").strip() if authorization else None
+
+    def current(authorization: str | None = Header(default=None)) -> dict | None:
+        """Usuario de la sesión (o None para visitantes y tokens vencidos: el mercado es público)."""
+        try:
+            return S.authenticate(store, bearer(authorization))
+        except DomainError:
+            return None
+
+    def need_user(authorization: str | None = Header(default=None)) -> dict:
+        return S.authenticate(store, bearer(authorization))       # 401 sin_sesion o sesion_expirada
 
     def need_buyer(u=Depends(need_user)) -> dict:
         if u["role"] != "comprador":
@@ -107,29 +148,58 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def need_admin(u=Depends(need_user)) -> dict:
         if u["role"] != "admin":
             raise DomainError(403, "solo_admin", "Esta sección es solo para el administrador.")
+        if S.must_setup_2fa(store, u):
+            raise DomainError(403, "2fa_requerido", "Activa la verificación en dos pasos para usar el panel del administrador.")
         return u
+
+    def cancelled(actor: str, action: str, fn):
+        """Ejecuta `fn`; si la cadena está alterada deja constancia de la operación cancelada en la auditoría."""
+        try:
+            return fn()
+        except DomainError as exc:
+            if exc.code == "cadena_alterada":
+                with store.transaction() as db:
+                    audit.record(db, actor, "operacion_cancelada", f"{action}: bloque #{exc.extra.get('failed_index')}", ok=False)
+            raise
 
     # ----- cuentas -----
     @app.post("/api/login")
     def login(body: Login):
         return S.login(store, body.username, body.password)
 
+    @app.post("/api/login/2fa")
+    def login_2fa(body: Mfa):
+        return S.login_2fa(store, body.mfa_token, body.code)
+
     @app.post("/api/register", status_code=201)
     def register(body: Register):
-        with store.transaction() as db:
-            S.create_user(db, body.username, body.password, body.name, "comprador")
-        return S.login(store, body.username, body.password)
+        return S.register(store, body.username, body.password, body.name)
 
     @app.get("/api/me")
     def me(u=Depends(need_user)):
-        return S.public_user(u)
+        return S.public_user(store, u)
+
+    @app.post("/api/refresh")
+    def refresh(authorization: str | None = Header(default=None)):
+        return S.refresh(store, bearer(authorization))
 
     @app.post("/api/logout")
     def logout(authorization: str | None = Header(default=None)):
-        token = authorization.removeprefix("Bearer ").strip() if authorization else ""
-        with store.transaction() as db:
-            db["sessions"].pop(token, None)
+        S.logout(store, bearer(authorization))
         return {"ok": True}
+
+    # ----- verificación en dos pasos -----
+    @app.post("/api/2fa/setup")
+    def setup_2fa(u=Depends(need_user)):
+        return S.setup_2fa(store, u["username"])
+
+    @app.post("/api/2fa/enable")
+    def enable_2fa(body: Code, u=Depends(need_user)):
+        return S.enable_2fa(store, u["username"], body.code)
+
+    @app.post("/api/2fa/disable")
+    def disable_2fa(body: Disable2FA, u=Depends(need_user)):
+        return S.disable_2fa(store, u["username"], body.password, body.code)
 
     # ----- mercado (visitantes pueden ver) -----
     @app.get("/api/market")
@@ -143,11 +213,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/tazos/{tid}/buy")
     def buy(tid: str, u=Depends(need_buyer)):
-        return S.buy(store, u["username"], tid)
+        return cancelled(u["username"], f"comprar {tid}", lambda: S.buy(store, u["username"], tid))
 
     @app.post("/api/tazos/{tid}/listing")
     def list_for_sale(tid: str, body: Price, u=Depends(need_buyer)):
-        return S.create_listing(store, u["username"], tid, body.price)
+        return cancelled(u["username"], f"publicar {tid}", lambda: S.create_listing(store, u["username"], tid, body.price))
 
     @app.delete("/api/tazos/{tid}/listing")
     def cancel(tid: str, u=Depends(need_user)):
@@ -168,18 +238,28 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def inventory(_=Depends(need_admin)):
         return {"items": S.admin_inventory(store.read())}
 
+    @app.get("/api/admin/audit")
+    def audit_log(limit: int = 200, action: str = "", _=Depends(need_admin)):
+        return S.audit_log(store.read(), min(max(limit, 1), 1000), action)
+
+    @app.post("/api/admin/mine-pending")
+    def mine_pending(u=Depends(need_admin)):
+        return cancelled(u["username"], "minar pendientes", lambda: S.mine_now(store, u["username"]))
+
     @app.post("/api/admin/tazos", status_code=201)
     def new_tazo(body: NewTazo, u=Depends(need_admin)):
-        with store.transaction() as db:
-            S.ensure_integrity(db)
-            return S.mint(db, body.name, body.series, body.rarity, body.price, body.color)
+        def run():
+            with store.transaction() as db:
+                S.ensure_integrity(db)
+                return S.mint(db, store, body.name, body.series, body.rarity, body.price, body.color, by=u["username"])
+        return cancelled(u["username"], "crear tazo", run)
 
     @app.delete("/api/admin/tazos/{tid}")
     def retire(tid: str, u=Depends(need_admin)):
-        return S.burn(store, tid, u["username"])
+        return cancelled(u["username"], f"retirar {tid}", lambda: S.burn(store, tid, u["username"]))
 
     @app.post("/api/admin/tazos/{tid}/image")
-    def set_image(tid: str, body: ImageUpload, _=Depends(need_admin)):
+    def set_image(tid: str, body: ImageUpload, u=Depends(need_admin)):
         if tid not in store.read()["tazos"]:
             raise DomainError(404, "no_existe", "Ese tazo no existe.")
         m = re.match(r"^data:image/(png|jpeg|webp|gif);base64,(.+)$", body.data, re.S)
@@ -198,11 +278,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise DomainError(422, "imagen_invalida", "El archivo no es una imagen válida.")
         clear_images(tid)
         (images_dir / f"{tid}.{'jpg' if kind == 'jpeg' else kind}").write_bytes(raw)
+        with store.transaction() as db:
+            audit.record(db, u["username"], "imagen_actualizada", tid)
         return {"image": image_url(tid)}
 
     @app.delete("/api/admin/tazos/{tid}/image")
-    def remove_image(tid: str, _=Depends(need_admin)):
+    def remove_image(tid: str, u=Depends(need_admin)):
         clear_images(tid)
+        with store.transaction() as db:
+            audit.record(db, u["username"], "imagen_quitada", tid)
         return {"image": None}
 
     @app.post("/api/admin/demo/tamper")
@@ -226,20 +310,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
             if body.block_index is None:
                 index = len(chain)
                 prev = chain[-1]["hash"] if chain else GENESIS_PREV
-                data = body.data or "[PRACTICA] Bloque de prueba de minado"
-                payload = {"type": "PRACTICA", "nota": data}
+                text = body.data or "[PRACTICA] Bloque de prueba de minado"
+                txs = [make_tx(S.now(), text, {"type": "PRACTICA", "nota": text})]
                 timestamp = S.now()
             else:
                 if body.block_index >= len(chain):
                     raise DomainError(404, "bloque_no_existe", "Ese bloque no existe.")
                 src = chain[body.block_index]
-                index, prev, timestamp, payload = src["index"], src["prev_hash"], src["timestamp"], src["payload"]
-                data = body.data or src["data"]
-                original = {"hash": src["hash"], "nonce": src["nonce"], "difficulty": src["difficulty"], "data": src["data"]}
+                index, prev, timestamp = src["index"], src["prev_hash"], src["timestamp"]
+                txs = copy.deepcopy(src["transactions"])
+                if body.data and body.data != txs[0]["data"]:        # cambiar el texto cambia la transacción y su Merkle
+                    txs[0]["data"] = body.data
+                    txs[0]["id"] = tx_id(txs[0])
+                original = {"hash": src["hash"], "nonce": src["nonce"], "difficulty": src["difficulty"],
+                            "merkle_root": src["merkle_root"], "data": src["transactions"][0]["data"]}
                 if body.block_index + 1 < len(chain):
                     next_prev = {"block": body.block_index + 1, "prev_hash": chain[body.block_index + 1]["prev_hash"]}
             try:
-                block, st = mine_with_stats(index, timestamp, body.difficulty, data, payload, prev)
+                block, st = mine_with_stats(index, timestamp, body.difficulty, txs, prev)
             except TimeoutError:
                 raise DomainError(408, "tiempo_agotado",
                                   "El minado pasó de 60 segundos y se detuvo. Prueba con una dificultad menor.")
@@ -256,13 +344,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/api/chain")
     def chain():
         db = store.read()
-        res = check_integrity(db["chain"], db["tazos"])
-        return {"integrity": res, "blocks": db["chain"], "difficulty": db["meta"]["difficulty"]}
+        return {"integrity": S.integrity(db), "blocks": db["chain"], "pending": db["pending"],
+                "difficulty": db["meta"]["difficulty"], "block_size": db["meta"]["block_size"]}
 
     @app.get("/api/chain/validate")
     def validate():
-        db = store.read()
-        return check_integrity(db["chain"], db["tazos"])
+        return S.integrity(store.read())
+
+    @app.get("/api/chain/proof/{block}/{position}")
+    def proof(block: int, position: int):
+        return S.proof_for(store.read(), block, position)
 
     @app.get("/")
     def home():

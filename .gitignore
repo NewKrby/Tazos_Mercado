@@ -5,3 +5,6 @@ __pycache__/
 data/db.json
 data/db.json.tmp
 .DS_Store
+data/keys.json
+data/secret.key
+data/db.v1.respaldo*.json

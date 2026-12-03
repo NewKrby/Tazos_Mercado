@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from . import services as S
-from .blockchain import GENESIS_PREV
 from .store import Store, empty_db
 
 TAZOS = [
@@ -36,18 +35,20 @@ USERS = [
 
 
 def seed(store: Store, difficulty: int = 4) -> None:
+    store.keys.reset()
     db = empty_db()
     db["meta"]["difficulty"] = difficulty
     for u in USERS:
-        S.create_user(db, *u[:4], balance=u[4])
-    S.append_block(db, "[GENESIS] Mercado de tazos iniciado", {"type": "GENESIS"})
+        S.create_user(db, store, *u[:4], balance=u[4])
+    S.genesis(db, store)
     for t in TAZOS:
-        S.mint(db, *t)
+        S.mint(db, store, *t, auto=False)
+    S.mine_all(db, per_block=6)          # las 18 acuñaciones entran en bloques de 6 transacciones
     with store.transaction() as live:
         live.clear()
         live.update(db)
 
-    # compras y reventas de ejemplo
+    # compras y reventas de ejemplo (cada 3 transacciones se mina un bloque)
     S.buy(store, "ana", "TZ-001")
     S.buy(store, "ana", "TZ-009")
     S.buy(store, "luis", "TZ-002")
@@ -63,3 +64,5 @@ def seed(store: Store, difficulty: int = 4) -> None:
     S.create_listing(store, "ana", "TZ-009", 22)
     S.create_listing(store, "luis", "TZ-005", 36)   # reventa con pérdida
     S.create_listing(store, "pablo", "TZ-003", 99)
+    with store.transaction() as live:               # lo que quedó pendiente se agrupa en un último bloque
+        S.mine_all(live)
